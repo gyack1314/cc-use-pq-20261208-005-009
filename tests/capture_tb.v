@@ -42,6 +42,7 @@ module capture_tb;
     reg [31:0] answer;
     reg [1023:0] wave_path;
     integer entry;
+    integer mark;
     reg [15:0] seen_events;
 
     function [7:0] add_crc;
@@ -348,12 +349,156 @@ module capture_tb;
         record(1, 240, 16'h0005, 1, 8, 2, 8'hc1, 0);
         wait_frames(6);
         repeat (15) @(negedge clk);
-        $display("capture: verified %0d frames, %0d payload-and-header bytes, audit, drain, reset", frames, next_byte);
+
+        // Warm restart with a stuffed pipe: one record in the DMA stage, four
+        // queued, one staged in admission and one held complete in the parser.
+        csr(1, 8'h04, 4, 0, answer);
+        @(negedge clk);
+        tx_ready = 0;
+        record(0, 7, 16'h0006, 0, 2, 1, 8'h30, 0);
+        record(0, 8, 16'h0007, 0, 2, 1, 8'h31, 0);
+        record(0, 9, 16'h0008, 0, 2, 1, 8'h32, 0);
+        record(0, 10, 16'h0009, 0, 2, 1, 8'h33, 0);
+        record(0, 11, 16'h000a, 0, 2, 1, 8'h34, 0);
+        record(0, 12, 16'h000b, 0, 2, 1, 8'h35, 0);
+        record(0, 13, 16'h000c, 0, 2, 1, 8'h36, 0);
+        if (rx_ready !== 2'b10)
+            $fatal(1, "a full store must backpressure while the empty lane stays open");
+        expect_frame(0, 7, 48'h000000020006, 0, 2, 1, 8'h30, 0, 0, 0);
+        expect_frame(0, 8, 48'h000000020007, 0, 2, 1, 8'h31, 0, 0, 0);
+        expect_frame(0, 9, 48'h000000020008, 0, 2, 1, 8'h32, 0, 0, 0);
+        expect_frame(0, 10, 48'h000000020009, 0, 2, 1, 8'h33, 0, 0, 0);
+        expect_frame(0, 11, 48'h00000002000a, 0, 2, 1, 8'h34, 0, 0, 0);
+        expect_frame(0, 12, 48'h00000002000b, 0, 2, 1, 8'h35, 0, 0, 0);
+        expect_frame(0, 13, 48'h00000002000c, 0, 2, 1, 8'h36, 0, 0, 0);
+        csr(1, 8'h04, 3, 0, answer);
+        csr(0, 8'h04, 0, 0, answer);
+        if (answer[15:8] != 8'h01 || !answer[3])
+            $fatal(1, "restart must bump the epoch and flag old records pending: %h", answer);
+        if (rx_ready[0] !== 1'b0 || rx_ready[1] !== 1'b1)
+            $fatal(1, "full old store keeps backpressure, empty lane reopens at once");
+        read_is(8'h44, 1);
+        answer = 0;
+        for (entry = 0; entry < 6; entry = entry + 1)
+            if (answer !== 32'h000001f5)
+                csr(0, 8'h24, 0, 0, answer);
+        if (answer !== 32'h000001f5)
+            $fatal(1, "restart must log its session boundary, got %h", answer);
+        // A new-session frame joins behind the old prefix and must not pass it.
+        expect_frame(1, 5, 48'h000000020008, 1, 3, 1, 8'h71, 1, 0, 0);
+        record(1, 5, 16'h0008, 1, 3, 1, 8'h71, 0);
+        repeat (6) @(negedge clk);
+        if (frames != 6)
+            $fatal(1, "new session record leaked past undelivered old records");
+        @(negedge clk);
+        tx_ready = 1;
+        wait_frames(14);
+        csr(0, 8'h04, 0, 0, answer);
+        if (answer[3] || answer[15:8] != 8'h01)
+            $fatal(1, "old prefix must be fully delivered before new traffic: %h", answer);
+
+        // Warm restart against a half frame and a DMA record parked before its CRC.
+        @(negedge clk);
+        tx_ready = 0;
+        record(0, 14, 16'h000d, 0, 2, 1, 8'h40, 0);
+        record(1, 6, 16'h000e, 1, 3, 1, 8'h72, 0);
+        expect_frame(0, 14, 48'h00000002000d, 0, 2, 1, 8'h40, 1, 0, 0);
+        expect_frame(1, 6, 48'h00000002000e, 1, 3, 1, 8'h72, 1, 0, 0);
+        mark = next_byte;
+        @(negedge clk);
+        tx_ready = 1;
+        while (next_byte < mark + 15)
+            @(negedge clk);
+        @(negedge clk);
+        tx_ready = 0;
+        // The DMA engine now holds seq 14 one byte short of its trailer.
+        beat(0, 8'ha6, 1, 0);
+        beat(0, 8'h0f, 0, 0);
+        beat(0, 8'h00, 0, 0);
+        csr(1, 8'h04, 3, 0, answer);
+        entry = 0;
+        while (rx_ready !== 2'b11 && entry < 4) begin
+            @(negedge clk);
+            entry = entry + 1;
+        end
+        if (rx_ready !== 2'b11)
+            $fatal(1, "both lines must accept new first bytes within four cycles");
+        // Residue of the cut frame: handshaken, faulted, never a new first frame.
+        beat(0, 8'h0d, 0, 0);
+        beat(0, 8'h00, 0, 0);
+        beat(0, 8'h21, 0, 0);
+        beat(0, 8'h02, 0, 0);
+        beat(0, 8'h99, 0, 0);
+        beat(0, 8'h77, 0, 1);
+        read_is(8'h30, 2);
+        expect_frame(0, 0, 48'h00000002000f, 0, 2, 1, 8'h50, 2, 0, 0);
+        expect_frame(1, 0, 48'h000000020010, 1, 3, 1, 8'h73, 2, 0, 0);
+        record(0, 0, 16'h000f, 0, 2, 1, 8'h50, 0);
+        record(1, 0, 16'h0010, 1, 3, 1, 8'h73, 0);
+        @(negedge clk);
+        tx_ready = 1;
+        wait_frames(18);
+
+        // Late marks of the old prefix are judged by the old session's
+        // watermark even when they launch after the restart; the new session
+        // starts a fresh level instead of inheriting it.
+        @(negedge clk);
+        tx_ready = 0;
+        expect_frame(0, 1, 48'h000000020014, 0, 2, 1, 8'h62, 2, 0, 0);
+        expect_frame(1, 1, 48'h000000020009, 1, 3, 1, 8'h75, 2, 0, 1);
+        record(0, 1, 16'h0014, 0, 2, 1, 8'h62, 0);
+        record(1, 1, 16'h0009, 1, 3, 1, 8'h75, 0);
+        csr(1, 8'h04, 3, 0, answer);
+        expect_frame(0, 2, 48'h000000020010, 0, 2, 1, 8'h63, 3, 0, 0);
+        record(0, 2, 16'h0010, 0, 2, 1, 8'h63, 0);
+        @(negedge clk);
+        tx_ready = 1;
+        wait_frames(21);
+
+        // Session number wraparound: epoch ff drains ahead of epoch 00.
+        repeat (252) csr(1, 8'h04, 3, 0, answer);
+        csr(0, 8'h04, 0, 0, answer);
+        if (answer[15:8] != 8'hff)
+            $fatal(1, "expected epoch ff before the wrap, got %h", answer[15:8]);
+        @(negedge clk);
+        tx_ready = 0;
+        expect_frame(0, 1, 48'h000000020011, 0, 2, 1, 8'h60, 8'hff, 0, 0);
+        record(0, 1, 16'h0011, 0, 2, 1, 8'h60, 0);
+        csr(1, 8'h04, 3, 0, answer);
+        csr(0, 8'h04, 0, 0, answer);
+        if (answer[15:8] != 8'h00 || !answer[3])
+            $fatal(1, "wrapped epoch must still flag the old record: %h", answer);
+        expect_frame(1, 2, 48'h000000020012, 1, 3, 1, 8'h74, 0, 0, 0);
+        record(1, 2, 16'h0012, 1, 3, 1, 8'h74, 0);
+        @(negedge clk);
+        tx_ready = 1;
+        wait_frames(23);
+        csr(0, 8'h04, 0, 0, answer);
+        if (answer[3])
+            $fatal(1, "old record from epoch ff was lost across the wrap");
+        read_is(8'h44, 256);
+
+        // A restart request is rejected while a drain-apply is pending.
+        @(negedge clk);
+        tx_ready = 0;
+        expect_frame(0, 3, 48'h000000020013, 0, 2, 1, 8'h61, 0, 0, 0);
+        record(0, 3, 16'h0013, 0, 2, 1, 8'h61, 0);
+        csr(1, 8'h04, 1, 0, answer);
+        csr(1, 8'h04, 3, 1, answer);
+        csr(1, 8'h04, 2, 0, answer);
+        csr(0, 8'h04, 0, 0, answer);
+        if (answer[15:8] != 8'h00)
+            $fatal(1, "rejected restart must not move the session: %h", answer);
+        @(negedge clk);
+        tx_ready = 1;
+        wait_frames(24);
+        repeat (15) @(negedge clk);
+        $display("capture: verified %0d frames, %0d payload-and-header bytes, audit, drain, reset, warm restart", frames, next_byte);
         $finish;
     end
 
     initial begin
-        #50000;
+        #200000;
         $fatal(1, "integration deadline: frames=%0d bytes=%0d tail=%0d", frames, next_byte, tail);
     end
 endmodule

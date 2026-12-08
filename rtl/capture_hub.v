@@ -33,6 +33,8 @@ module capture_hub #(
 
     wire drain;
     wire new_session;
+    wire restart;
+    wire restart_event;
     wire [7:0] epoch;
     wire [15:0] max_age;
     wire [15:0] max_future;
@@ -61,6 +63,7 @@ module capture_hub #(
     wire [255:0] items;
 
     wire output_idle;
+    wire dma_old;
     wire launch_ready;
     wire launch;
     wire launch_lane;
@@ -97,6 +100,18 @@ module capture_hub #(
                           1'b0, occupancy[5:3], 1'b0, occupancy[2:0]};
     wire quiescent = blockers == 0;
 
+    // Records tagged with a stale epoch are the old session's prefix. The
+    // arbiter holds back new-session launches while any of them sit in the
+    // parsers or admission stages; the status bit also counts the queues and
+    // the DMA engine so the host can confirm the boundary has fully passed.
+    wire [1:0] parser_old;
+    wire [1:0] admit_old;
+    wire [1:0] ring_old;
+    wire old_upstream = (|parser_old) || (|admit_old);
+    wire old_present = old_upstream || (|ring_old) || dma_old;
+    assign ring_old[0] = head_valid[0] && (head_meta[50:43] != epoch);
+    assign ring_old[1] = head_valid[1] && (head_meta[162:155] != epoch);
+
     genvar lane;
     generate
         for (lane = 0; lane < 2; lane = lane + 1) begin : inputs
@@ -106,6 +121,7 @@ module capture_hub #(
 
             wire frame_valid;
             wire frame_ready;
+            wire [7:0] frame_epoch;
             wire [15:0] frame_seq;
             wire [15:0] frame_time;
             wire [4:0] frame_length;
@@ -126,7 +142,9 @@ module capture_hub #(
             record_rx #(.IDLE_LIMIT(INPUT_TIMEOUT)) receiver (
                 .clk(clk),
                 .reset(reset),
+                .restart(restart),
                 .open_enable(!drain),
+                .epoch(epoch),
                 .in_byte(rx_byte[lane*8 +: 8]),
                 .in_valid(rx_valid[lane]),
                 .in_first(rx_first[lane]),
@@ -135,6 +153,7 @@ module capture_hub #(
                 .idle(rx_idle[lane]),
                 .frame_valid(frame_valid),
                 .frame_ready(frame_ready),
+                .frame_epoch(frame_epoch),
                 .frame_seq(frame_seq),
                 .frame_time(frame_time),
                 .frame_length(frame_length),
@@ -151,6 +170,7 @@ module capture_hub #(
                 .clk(clk),
                 .reset(reset),
                 .new_session(new_session),
+                .restart(restart),
                 .now_time(now_time),
                 .epoch(epoch),
                 .max_age(max_age),
@@ -159,6 +179,7 @@ module capture_hub #(
                 .allowed_kinds(allowed_kinds[lane*4 +: 4]),
                 .frame_valid(frame_valid),
                 .frame_ready(frame_ready),
+                .frame_epoch(frame_epoch),
                 .frame_seq(frame_seq),
                 .frame_time(frame_time),
                 .frame_length(frame_length),
@@ -201,6 +222,7 @@ module capture_hub #(
                 .clk(clk),
                 .reset(reset),
                 .new_session(new_session),
+                .restart(restart),
                 .has_credit(!drain && put_ready[lane]),
                 .silence_limit(silence_limit),
                 .sample_enqueued(put_valid[lane] && put_ready[lane]),
@@ -220,6 +242,8 @@ module capture_hub #(
                 {health_seq, health_detail, health_code, LANE_ID, HEALTH_ORIGIN};
 
             assign queue_full[lane] = occupancy[lane*3 +: 3] == SLOT_DEPTH;
+            assign parser_old[lane] = frame_valid && (frame_epoch != epoch);
+            assign admit_old[lane] = put_valid[lane] && (put_meta[50:43] != epoch);
             assign item_valid[RX_ORIGIN] = rx_fault;
             assign item_valid[POLICY_ORIGIN] = policy_event;
             assign items[RX_ORIGIN*32 +: 32] =
@@ -234,6 +258,8 @@ module capture_hub #(
         .reset(reset),
         .new_session(new_session),
         .drain(drain),
+        .epoch(epoch),
+        .old_upstream(old_upstream),
         .wait_limit(wait_limit),
         .head_valid(head_valid),
         .head_meta(head_meta),
@@ -260,6 +286,8 @@ module capture_hub #(
         .launch_late(launch_late),
         .launch_meta(launch_meta),
         .launch_payload(launch_payload),
+        .epoch(epoch),
+        .busy_old(dma_old),
         .idle(output_idle),
         .out_byte(tx_byte),
         .out_valid(tx_valid),
@@ -273,8 +301,9 @@ module capture_hub #(
 
     assign item_valid[4] = late_event;
     assign items[4*32 +: 32] = {late_seq, late_detail, 4'd11, late_lane, 3'd4};
-    assign item_valid[5] = apply_event;
-    assign items[5*32 +: 32] = {apply_cycles, epoch, 4'd12, 1'b0, 3'd5};
+    assign item_valid[5] = apply_event || restart_event;
+    assign items[5*32 +: 32] = apply_event ? {apply_cycles, epoch, 4'd12, 1'b0, 3'd5}
+                                           : {16'd0, epoch, 4'd15, 1'b0, 3'd5};
 
     event_log audit (
         .clk(clk),
@@ -331,8 +360,10 @@ module capture_hub #(
         .quiescent(quiescent),
         .blockers(blockers),
         .queues(queues),
+        .old_present(old_present),
         .drain(drain),
         .new_session(new_session),
+        .restart(restart),
         .epoch(epoch),
         .max_age(max_age),
         .max_future(max_future),
@@ -345,6 +376,7 @@ module capture_hub #(
         .health_sequence(health_sequence),
         .apply_event(apply_event),
         .apply_cycles(apply_cycles),
+        .restart_event(restart_event),
         .audit_detail_valid(audit_detail_valid),
         .audit_detail(audit_detail),
         .audit_level(audit_level),

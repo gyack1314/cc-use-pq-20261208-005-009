@@ -18,9 +18,10 @@ module receiver_tb;
     wire [15:0] fault_seq;
     wire [7:0] detail;
     record_rx #(.IDLE_LIMIT(5)) dut (
-        .clk(clk), .reset(reset), .open_enable(enable), .in_byte(octet),
+        .clk(clk), .reset(reset), .restart(1'b0), .open_enable(enable),
+        .epoch(8'd0), .in_byte(octet),
         .in_valid(valid), .in_first(first), .in_last(last), .in_ready(ready), .idle(idle),
-        .frame_valid(received), .frame_ready(collect), .frame_seq(frame_seq),
+        .frame_valid(received), .frame_ready(collect), .frame_epoch(), .frame_seq(frame_seq),
         .frame_time(timestamp), .frame_length(length), .frame_kind(kind),
         .frame_quality(quality), .frame_payload(payload), .fault_valid(fault),
         .fault_code(code), .fault_seq(fault_seq), .fault_detail(detail)

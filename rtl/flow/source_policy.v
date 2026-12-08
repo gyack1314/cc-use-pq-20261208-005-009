@@ -2,6 +2,7 @@ module source_policy (
     input wire clk,
     input wire reset,
     input wire new_session,
+    input wire restart,
     input wire [47:0] now_time,
     input wire [7:0] epoch,
     input wire [15:0] max_age,
@@ -11,6 +12,7 @@ module source_policy (
 
     input wire frame_valid,
     output wire frame_ready,
+    input wire [7:0] frame_epoch,
     input wire [15:0] frame_seq,
     input wire [15:0] frame_time,
     input wire [4:0] frame_length,
@@ -38,11 +40,20 @@ module source_policy (
 
     reg have_seq;
     reg [15:0] previous_seq;
+    reg session_fresh;
     reg pending;
     reg [111:0] saved_meta;
     reg [127:0] saved_payload;
     reg [3:0] decision;
     reg [7:0] detail;
+
+    // A frame tagged with a stale epoch was admitted before the last warm
+    // restart and still answers to the old sequence base. The base itself is
+    // only retired when the first frame of the new session arrives, so old
+    // frames straggling behind the restart keep their own continuity.
+    wire frame_old = frame_epoch != epoch;
+    wire first_of_session = session_fresh && !frame_old;
+    wire seq_known = have_seq && !first_of_session;
 
     wire [15:0] step = frame_seq - previous_seq;
     wire [15:0] missing = step - 16'd1;
@@ -63,7 +74,7 @@ module source_policy (
 
     wire retire = pending && record_ready;
     // Turn over a staging slot on the same edge its old record is enqueued.
-    assign frame_ready = !reset && !new_session && (!pending || retire);
+    assign frame_ready = !reset && !new_session && !restart && (!pending || retire);
     assign record_valid = pending;
     assign record_meta = saved_meta;
     assign record_payload = saved_payload;
@@ -78,12 +89,12 @@ module source_policy (
         end else if (!time_ok) begin
             decision = OUTSIDE_TIME;
             detail = time_detail;
-        end else if (have_seq && step == 0) begin
+        end else if (seq_known && step == 0) begin
             decision = DUPLICATE;
-        end else if (have_seq && step[15]) begin
+        end else if (seq_known && step[15]) begin
             decision = BACKWARD;
             detail = (step == 16'h8000) ? 8'h01 : 8'h00;
-        end else if (have_seq && step > max_step) begin
+        end else if (seq_known && step > max_step) begin
             decision = STEP_LIMIT;
             detail = missing_cap;
         end
@@ -105,6 +116,7 @@ module source_policy (
         if (reset) begin
             have_seq <= 0;
             previous_seq <= 0;
+            session_fresh <= 1;
             pending <= 0;
             saved_meta <= 0;
             saved_payload <= 0;
@@ -118,7 +130,11 @@ module source_policy (
                 // The controller only grants this transition with all stages empty.
                 have_seq <= 0;
                 previous_seq <= 0;
-            end
+                session_fresh <= 1'b1;
+            end else if (restart)
+                // A warm restart keeps the old base until every old frame has
+                // passed; the first new-session frame rebases on arrival.
+                session_fresh <= 1'b1;
             if (retire)
                 pending <= 0;
             if (frame_valid && frame_ready) begin
@@ -127,12 +143,15 @@ module source_policy (
                 else begin
                     pending <= 1'b1;
                     saved_payload <= frame_payload;
-                    saved_meta <= {extended_stamp, 5'd0, (have_seq ? missing_cap : 8'd0), epoch,
+                    saved_meta <= {extended_stamp, 5'd0, (seq_known ? missing_cap : 8'd0),
+                                   frame_epoch,
                                    frame_quality, frame_kind, frame_length, frame_time, frame_seq};
-                    if (have_seq && step > 1)
+                    if (seq_known && step > 1)
                         flag_event(GAP, frame_seq, missing_cap);
                     have_seq <= 1'b1;
                     previous_seq <= frame_seq;
+                    if (!frame_old)
+                        session_fresh <= 1'b0;
                 end
             end
         end

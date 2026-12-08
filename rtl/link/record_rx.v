@@ -3,7 +3,9 @@ module record_rx #(
 ) (
     input wire clk,
     input wire reset,
+    input wire restart,
     input wire open_enable,
+    input wire [7:0] epoch,
     input wire [7:0] in_byte,
     input wire in_valid,
     input wire in_first,
@@ -13,6 +15,7 @@ module record_rx #(
 
     output reg frame_valid,
     input wire frame_ready,
+    output reg [7:0] frame_epoch,
     output reg [15:0] frame_seq,
     output reg [15:0] frame_time,
     output reg [4:0] frame_length,
@@ -51,7 +54,10 @@ module record_rx #(
     wire transfer = in_valid && in_ready;
     assign idle = !active && !frame_valid;
     // A started frame can finish under a drain. A new SOP cannot get past it.
-    assign in_ready = !reset && !frame_valid && (open_enable || (active && !in_first));
+    // A warm restart edge accepts no byte at all, so an old frame cut there
+    // stays incomplete and a held complete frame keeps its old session tag.
+    assign in_ready = !reset && !restart && !frame_valid &&
+                      (open_enable || (active && !in_first));
     wire restart_during_drain = active && !open_enable && in_valid && in_first;
 
     function [7:0] crc_byte;
@@ -100,6 +106,7 @@ module record_rx #(
             skipping <= 0;
             have_seq <= 0;
             frame_valid <= 0;
+            frame_epoch <= 0;
             frame_seq <= 0;
             frame_time <= 0;
             frame_length <= 0;
@@ -120,7 +127,17 @@ module record_rx #(
             else if (!restart_during_drain)
                 idle_cycles <= idle_cycles + 1'b1;
 
-            if (restart_during_drain) begin
+            if (restart) begin
+                // Warm restart: a partial frame belongs to the old session and
+                // can never complete, so it is dropped and its residue cannot
+                // open a new-session frame. A completed frame stays held and
+                // drains with the epoch it captured before the restart.
+                if (active)
+                    report_fault(FRAMING, have_seq ? frame_seq : 16'hffff, 8'h04);
+                state <= WAIT_START;
+                skipping <= 1'b0;
+                have_seq <= 1'b0;
+            end else if (restart_during_drain) begin
                 report_fault(FRAMING, have_seq ? frame_seq : 16'hffff, 8'h01);
                 abandon_frame(1'b0);
             end else if (!transfer) begin
@@ -201,8 +218,10 @@ module record_rx #(
                             report_fault(FRAMING, frame_seq, 8'h03);
                         else if (in_byte != checksum)
                             report_fault(CHECKSUM, frame_seq, checksum ^ in_byte);
-                        else
+                        else begin
                             frame_valid <= 1'b1;
+                            frame_epoch <= epoch;
+                        end
                         abandon_frame(!in_last);
                     end
                     default: abandon_frame(1'b1);

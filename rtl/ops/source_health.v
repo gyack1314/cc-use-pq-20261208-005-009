@@ -2,6 +2,7 @@ module source_health (
     input wire clk,
     input wire reset,
     input wire new_session,
+    input wire restart,
     input wire has_credit,
     input wire [15:0] silence_limit,
     input wire sample_enqueued,
@@ -29,7 +30,7 @@ module source_health (
     wire [7:0] capped_age = (listening_edges > 255) ? 8'hff : listening_edges[7:0];
 
     always @(posedge clk) begin
-        if (reset || new_session) begin
+        if (reset || new_session || restart) begin
             listening_edges <= 0;
             status <= SEARCHING;
             seen <= 0;

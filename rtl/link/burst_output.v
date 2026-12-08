@@ -7,6 +7,8 @@ module burst_output (
     input wire launch_late,
     input wire [111:0] launch_meta,
     input wire [127:0] launch_payload,
+    input wire [7:0] epoch,
+    output wire busy_old,
     output wire idle,
 
     output wire [7:0] out_byte,
@@ -48,6 +50,9 @@ module burst_output (
 
     wire transfer = out_valid && out_ready;
     assign idle = !busy;
+    // A record loaded before a warm restart keeps its latched session tag,
+    // late flag and CRC all the way to the trailer handshake.
+    assign busy_old = busy && (meta[50:43] != epoch);
     assign out_valid = busy && !reset;
     assign out_first = out_valid && state == MAGIC;
     assign out_last = out_valid && state == TRAILER;

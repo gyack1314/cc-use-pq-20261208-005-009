@@ -25,7 +25,8 @@ module operations_tb;
     wire [3:0] code;
     wire [7:0] info_value;
     source_health contact (
-        .clk(clk), .reset(reset), .new_session(restart), .has_credit(credit),
+        .clk(clk), .reset(reset), .new_session(restart), .restart(1'b0),
+        .has_credit(credit),
         .silence_limit(16'd4), .sample_enqueued(enqueue), .sample_seq(seq),
         .listening_edges(listened), .status(status), .seen(known),
         .last_sequence(last_sequence), .event_valid(alarm), .event_code(code),

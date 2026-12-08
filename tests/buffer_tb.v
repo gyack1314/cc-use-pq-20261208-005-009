@@ -31,6 +31,7 @@ module buffer_tb;
     wire [15:0] late_seq;
     window_arbiter merger (
         .clk(clk), .reset(reset), .new_session(session), .drain(drain),
+        .epoch(8'd0), .old_upstream(1'b0),
         .wait_limit(limit), .head_valid(available), .head_meta(two_meta),
         .head_payload(256'd0), .head_take(taken), .launch_ready(receiver_ready),
         .launch(launch), .launch_lane(lane), .launch_late(late),

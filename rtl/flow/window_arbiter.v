@@ -3,6 +3,8 @@ module window_arbiter (
     input wire reset,
     input wire new_session,
     input wire drain,
+    input wire [7:0] epoch,
+    input wire old_upstream,
     input wire [7:0] wait_limit,
 
     input wire [1:0] head_valid,
@@ -28,12 +30,21 @@ module window_arbiter (
     reg [7:0] alone_waited;
     reg have_watermark;
     reg [47:0] watermark;
+    reg [7:0] watermark_epoch;
 
     wire [47:0] time_0 = head_meta[111:64];
     wire [47:0] time_1 = head_meta[223:176];
-    wire both = &head_valid;
-    wire one = ^head_valid;
-    wire only_lane = head_valid[1];
+    // Heads tagged with a stale epoch are pre-restart records. While any of
+    // them remain queued or still sit in the parser/admission stages, only
+    // old heads may launch, so the old prefix never interleaves with the new
+    // session on the DMA stream.
+    wire head_old_0 = head_valid[0] && (head_meta[50:43] != epoch);
+    wire head_old_1 = head_valid[1] && (head_meta[162:155] != epoch);
+    wire any_old = head_old_0 || head_old_1 || old_upstream;
+    wire [1:0] eligible = any_old ? {head_old_1, head_old_0} : head_valid;
+    wire both = &eligible;
+    wire one = ^eligible;
+    wire only_lane = eligible[1];
     wire equal_time = (time_0 == time_1);
     wire waited = alone_armed && alone_lane == only_lane && alone_waited >= wait_limit;
 
@@ -48,7 +59,12 @@ module window_arbiter (
     assign launch_payload = launch_lane ? head_payload[255:128] : head_payload[127:0];
 
     wire [47:0] selected_time = launch_meta[111:64];
-    assign launch_late = have_watermark && selected_time < watermark;
+    wire [7:0] selected_epoch = launch_meta[50:43];
+    // The watermark belongs to one session at a time. Old records keep being
+    // judged by the old session's level; the first launch of a new session
+    // starts a fresh level instead of inheriting the old one.
+    wire same_session = have_watermark && (watermark_epoch == selected_epoch);
+    assign launch_late = same_session && selected_time < watermark;
 
     always @(posedge clk) begin
         if (reset) begin
@@ -58,6 +74,7 @@ module window_arbiter (
             alone_waited <= 0;
             have_watermark <= 0;
             watermark <= 0;
+            watermark_epoch <= 0;
             event_valid <= 0;
             event_lane <= 0;
             event_seq <= 0;
@@ -90,6 +107,7 @@ module window_arbiter (
                     event_detail <= 8'd0;
                 end else begin
                     watermark <= selected_time;
+                    watermark_epoch <= selected_epoch;
                     have_watermark <= 1;
                 end
             end

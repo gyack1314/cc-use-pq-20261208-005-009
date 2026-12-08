@@ -21,8 +21,10 @@ module bench_control #(
     input wire quiescent,
     input wire [7:0] blockers,
     input wire [15:0] queues,
+    input wire old_present,
     output wire drain,
     output wire new_session,
+    output wire restart,
     output reg [7:0] epoch,
     output reg [15:0] max_age,
     output reg [15:0] max_future,
@@ -35,6 +37,7 @@ module bench_control #(
     input wire [31:0] health_sequence,
     output reg apply_event,
     output reg [15:0] apply_cycles,
+    output reg restart_event,
 
     input wire audit_detail_valid,
     input wire [31:0] audit_detail,
@@ -96,6 +99,7 @@ module bench_control #(
     wire is_action = is_write && req_addr == STATUS_ACTION;
     wire request_apply = is_action && req_data == 32'd1 && !bad_write;
     wire request_cancel = is_action && req_data == 32'd2 && !bad_write;
+    wire request_restart = is_action && req_data == 32'd3 && !bad_write;
     wire [16:0] comparison_span = {1'b0, staged_age} + {1'b0, staged_future};
     wire config_valid = comparison_span < 17'h08000 &&
                         staged_step != 0 && !staged_step[15] && staged_silence != 0 &&
@@ -112,6 +116,8 @@ module bench_control #(
     // barrier. A successfully cancelled drain resumes on the following edge.
     assign drain = pending || request_apply;
     assign new_session = !reset && pending && quiescent && !request_cancel;
+    // A warm restart is a single-edge pulse on the accepting request edge.
+    assign restart = request_restart;
     assign audit_index = audit_slot[2:0];
     assign metrics_index = req_addr[5:2];
     assign audit_pop = take && !req_write && req_addr == AUDIT_DETAIL && audit_detail_valid;
@@ -124,7 +130,8 @@ module bench_control #(
         bad_address = 0;
         case (req_addr)
             IDENTIFICATION: answer = 32'h43415001;
-            STATUS_ACTION: answer = {8'd0, blockers, epoch, 5'd0, config_valid, quiescent, pending};
+            STATUS_ACTION: answer = {8'd0, blockers, epoch, 4'd0, old_present,
+                                     config_valid, quiescent, pending};
             STAGED_WINDOW: answer = {staged_future, staged_age};
             STAGED_SOURCE: answer = {staged_kinds, staged_wait, staged_step};
             ACTIVE_WINDOW: answer = {max_future, max_age};
@@ -166,6 +173,7 @@ module bench_control #(
                 case (req_data)
                     32'd1: bad_write = pending || !config_valid;
                     32'd2: bad_write = !pending;
+                    32'd3: bad_write = pending;
                     32'd4, 32'd8, 32'd16: bad_write = 0;
                     default: bad_write = 1;
                 endcase
@@ -196,6 +204,7 @@ module bench_control #(
             elapsed <= 0;
             apply_cycles <= 0;
             apply_event <= 0;
+            restart_event <= 0;
         end else begin
             if (take) begin
                 rsp_valid <= 1;
@@ -205,6 +214,7 @@ module bench_control #(
                 rsp_valid <= 0;
 
             apply_event <= 0;
+            restart_event <= 0;
             if (is_write && !bad_write) begin
                 case (req_addr)
                     STAGED_SOURCE: {staged_kinds, staged_wait, staged_step} <= req_data;
@@ -212,6 +222,13 @@ module bench_control #(
                     STAGED_HEALTH: staged_silence <= req_data[15:0];
                     default: begin end
                 endcase
+            end
+
+            if (request_restart) begin
+                // The session boundary moves at once; everything already
+                // admitted keeps the old epoch and drains on its own.
+                epoch <= epoch + 1'b1;
+                restart_event <= 1'b1;
             end
 
             if (request_apply) begin
